@@ -1,0 +1,221 @@
+master aduino:
+husky lens: hitam - gnd
+                    merah - 5v
+                    biru - a5
+                    hijau a4
+
+potentiometer: kanan - 5v
+                          kiri - gnd
+                          tengah - a0
+
+master  11 to slave a0
+master 10 to slave a1
+master gnd to slave gnd
+
+slave arduino:
+
+led: long led - d2
+        short leg series with resistor - gnd
+
+buzzer: pendek - gnd
+             panjang - a2
+
+servo: oren - d9
+            merah - 5v
+            brown - gnd
+
+dc motor(motor 1): merah - a
+                                  hitam - b
+
+
+dont forget to change to Vin for motor shield
+
+code :
+
+1.SLAVE
+
+#include <SoftwareSerial.h>
+#include <AFMotor.h>
+#include <Servo.h>
+
+SoftwareSerial slaveSerial(A0, A1); // RX, TX
+
+AF_DCMotor motor(1); // DC Motor on M1
+Servo myServo;       
+
+const int LED_PIN = 2;
+const int BUZZER_PIN = A2; // Using A2 with standard Long/Short leg wiring
+
+// Variables to hold parsed data
+int potTarget = 0;
+int servoTarget = 0;
+int ledTarget = 0;
+int buzzerTarget = 0;
+int msgTarget = 0;
+
+int currentServoPos = -1; 
+
+void setup() {
+  Serial.begin(9600);      
+  slaveSerial.begin(9600); 
+  
+  slaveSerial.setTimeout(30); 
+  
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  
+  // Start with components completely OFF (LOW)
+  digitalWrite(LED_PIN, LOW);
+  digitalWrite(BUZZER_PIN, LOW); 
+  
+  myServo.attach(9); 
+  
+  motor.setSpeed(150); 
+  motor.run(FORWARD);
+}
+
+void loop() {
+  if (slaveSerial.available() > 0) {
+    if (slaveSerial.read() == '<') {
+      potTarget = slaveSerial.parseInt();
+      servoTarget = slaveSerial.parseInt();
+      ledTarget = slaveSerial.parseInt();
+      buzzerTarget = slaveSerial.parseInt();
+      msgTarget = slaveSerial.parseInt();
+      
+      // Actuate Servo
+      if (servoTarget != currentServoPos) {
+        myServo.write(servoTarget);
+        currentServoPos = servoTarget; 
+      }
+      
+      // Actuate LED
+      digitalWrite(LED_PIN, ledTarget == 1 ? HIGH : LOW);
+      
+      // STANDARD BUZZER LOGIC: 
+      // 1 (Object 2 or All Objects detected) = HIGH (Turn Buzzer ON)
+      // 0 (Nothing or Object 1 detected) = LOW (Turn Buzzer OFF)
+      digitalWrite(BUZZER_PIN, buzzerTarget == 1 ? HIGH : LOW);
+      
+      // Clear out any leftover junk in the serial buffer 
+      while(slaveSerial.available() > 0) {
+        slaveSerial.read();
+      }
+    }
+  }
+}
+
+
+
+2.MASTER
+
+#include "HUSKYLENS.h"
+#include <SoftwareSerial.h>
+#include <Wire.h>
+
+HUSKYLENS huskylens;
+SoftwareSerial masterSerial(10, 11); // RX, TX
+
+const int POT_PIN = A0;
+
+// Trackers
+int lastMsgState = -1; 
+int sentServoPos = -1; // Tracks the actual commanded position sent to the Slave
+
+void setup() {
+  Serial.begin(9600);       
+  masterSerial.begin(9600); 
+  Wire.begin();
+
+  while (!huskylens.begin(Wire)) {
+    Serial.println(F("Huskylens connection failed! Check I2C wiring."));
+    delay(100);
+  }
+  Serial.println(F("Master Ready. Huskylens Online."));
+}
+
+void loop() {
+  // 1. Read Potentiometer
+  int potValue = analogRead(POT_PIN);
+  int rawServoPos = map(potValue, 0, 1023, 0, 180); 
+
+  // THE DEADBAND FILTER: 
+  // Only update the commanded position if the knob moved by 2 degrees or more.
+  // This completely eliminates analog sensor jitter.
+  if (abs(rawServoPos - sentServoPos) >= 2) {
+    sentServoPos = rawServoPos; // Lock in the new stable position
+    
+    // Print the clean update to the Serial Monitor
+    Serial.print("Potentiometer Value: ");
+    Serial.print(potValue);
+    Serial.print(" | Command Servo to: ");
+    Serial.println(sentServoPos);
+  }
+
+  // 2. Read Huskylens & Determine States
+  bool obj1 = false;
+  bool obj2 = false;
+  bool obj3 = false;
+
+  if (huskylens.request()) {
+    for (int i = 0; i < huskylens.countBlocks(); i++) {
+      HUSKYLENSResult result = huskylens.getBlock(i);
+      if (result.ID == 1) obj1 = true;
+      if (result.ID == 2) obj2 = true;
+      if (result.ID == 3) obj3 = true;
+    }
+  }
+
+  // 3. Logic Mapping
+  int ledState = 0;
+  int buzzerState = 0;
+  int msgState = 0; 
+
+  if (obj3) {
+    ledState = 1;     
+    buzzerState = 1;  
+    msgState = 3;
+  } else if (obj2) {
+    ledState = 0;
+    buzzerState = 1;  
+    msgState = 2;
+  } else if (obj1) {
+    ledState = 1;     
+    buzzerState = 0;
+    msgState = 1;
+  } else {
+    ledState = 0;
+    buzzerState = 0;
+    msgState = 0;
+  }
+
+  // 4. Print Object Detection States
+  if (msgState != lastMsgState) {
+    if (msgState == 1) {
+      Serial.println(">>> object 1 detected");
+    } else if (msgState == 2) {
+      Serial.println(">>> object 2 detected");
+    } else if (msgState == 3) {
+      Serial.println(">>> object 3 detected");
+    } else if (msgState == 0) {
+      Serial.println(">>> scanning... (nothing detected)");
+    }
+    lastMsgState = msgState;
+  }
+
+  // 5. Send Packet to Slave 
+  // Notice we are sending "sentServoPos" now, which is filtered and stable!
+  masterSerial.print("<");
+  masterSerial.print(potValue); 
+  masterSerial.print(",");
+  masterSerial.print(sentServoPos); 
+  masterSerial.print(",");
+  masterSerial.print(ledState);
+  masterSerial.print(",");
+  masterSerial.print(buzzerState);
+  masterSerial.print(",");
+  masterSerial.print(msgState);
+  masterSerial.println(">");
+
+  delay(150); 
+}
